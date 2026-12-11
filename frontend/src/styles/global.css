@@ -262,3 +262,9 @@ h2 {
 .fail-tag { background: #fed7d7; color: #9b2c2c; padding: 2px 8px; border-radius: 999px; font-size: 11px; }
 .warn-tag { background: #feebc8; color: #9a4b00; padding: 2px 8px; border-radius: 999px; font-size: 11px; }
 .head-meta { color: var(--muted); font-size: 12px; }
+.notice-text { color: #1b5e21; }
+.handoff-panel { background: #fff; border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin: 0 0 14px; }
+.handoff-panel h3 { margin: 0 0 4px; font-size: 15px; }
+.handoff-panel .data-table { margin-top: 8px; }
+.handoff-reason { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+.row-meta { display: block; width: 100%; color: var(--muted); font-size: 11px; margin-top: 4px; }

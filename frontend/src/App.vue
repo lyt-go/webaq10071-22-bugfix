@@ -24,20 +24,34 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { downloadAllJson, downloadCrossModuleCsv, batchResetAll, generateCrossModuleReport } from '@/api/local-service'
+import { subscribeRows } from '@/data/local-store'
 
 const reportSummary = ref('')
 
 const metaInfo = computed(() => reportSummary.value)
 
-onMounted(() => {
+function refreshSummary() {
   try {
     const report = generateCrossModuleReport()
     reportSummary.value = `共${report.totalModules}个模块，${report.totalEntries}条记录`
   } catch {
     reportSummary.value = ''
   }
+}
+
+let unsubscribe: (() => void) | null = null
+
+onMounted(() => {
+  refreshSummary()
+  // 另一个标签页登记/办理后，顶部总数和列表一起刷新，不整页重载。
+  unsubscribe = subscribeRows(refreshSummary)
+})
+
+onBeforeUnmount(() => {
+  unsubscribe?.()
+  unsubscribe = null
 })
 
 function downloadFullReport() {

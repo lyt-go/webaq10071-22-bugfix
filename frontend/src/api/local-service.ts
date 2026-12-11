@@ -1,10 +1,20 @@
 import { MODULE_BY_KEY } from '@/data/modules'
-import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
-import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
+import { allRows, commitRows, listRows, resetRows, saveAllRows, seedRows, windowId } from '@/data/local-store'
+import type {
+  ActionResult,
+  EntryRow,
+  HandoffCheck,
+  HoldRule,
+  ModuleMeta,
+  OverviewResult,
+  PageResult,
+} from '@/data/types'
 import { domainFor } from '@/domain'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
+
+const ENTRY_NO_FIELD = '登记编号'
 
 export function moduleMeta(key: string): ModuleMeta {
   const meta = MODULE_BY_KEY.get(key)
@@ -25,8 +35,31 @@ export function filterRows(rows: EntryRow[], filters: Record<string, string>): E
 }
 
 export function listEntries(key: string, filters: Record<string, string> = {}): PageResult {
+  // 每次都从 localStorage 重新读取，另一个标签页刚登记的也不会漏。
   const matched = filterRows(listRows(key), filters)
   return { items: matched, total: matched.length, page: 1, size: matched.length }
+}
+
+/**
+ * 登记编号按「模块前缀 + 全库最大流水号」生成，并跳过库中已占用的编号。
+ * 两个标签页同时登记时会拿到不同编号，不会像原来那样各自算出同一个 id。
+ */
+function nextEntryNo(key: string, rows: EntryRow[]): string {
+  const prefix = key.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4).padEnd(4, 'X')
+  const used = new Set(
+    rows.map((row) => String(row[ENTRY_NO_FIELD] ?? '').trim()).filter(Boolean),
+  )
+  let serial = 0
+  for (const value of used) {
+    const match = value.match(/(\d+)\s*$/)
+    if (match) serial = Math.max(serial, Number(match[1]))
+  }
+  let candidate = ''
+  do {
+    serial += 1
+    candidate = `${prefix}-${String(serial).padStart(4, '0')}`
+  } while (used.has(candidate))
+  return candidate
 }
 
 export function createEntry(key: string, values: Record<string, string>): ActionResult {
@@ -35,48 +68,170 @@ export function createEntry(key: string, values: Record<string, string>): Action
   if (missing.length) {
     return { ok: false, message: `校验未通过：${missing.join('、')}` }
   }
-  const rows = listRows(key)
-  const id = Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
-  const entry: EntryRow = {
-    id,
-    ...Object.fromEntries(meta.fields.map((field) => [field, values[field]?.trim() ?? ''])),
-    status: meta.statuses[0],
-    pending: true,
-    abnormal: false,
-  }
-  saveRows(key, [...rows, entry])
-  return { ok: true, message: `${meta.entity}已登记` }
+  // 在写入前一刻才读取并编号：另一个标签页刚登记的数据也会被算进去。
+  return commitRows(key, (rows) => {
+    const id = Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
+    const suppliedNo = values[ENTRY_NO_FIELD]?.trim() ?? ''
+    const entryNo = suppliedNo && !rows.some((row) => String(row[ENTRY_NO_FIELD] ?? '').trim() === suppliedNo)
+      ? suppliedNo
+      : nextEntryNo(key, rows)
+    const entry: EntryRow = {
+      id,
+      ...Object.fromEntries(meta.fields.map((field) => [field, values[field]?.trim() ?? ''])),
+      [ENTRY_NO_FIELD]: entryNo,
+      status: meta.statuses[0],
+      pending: true,
+      abnormal: false,
+      修订号: 1,
+    }
+    return {
+      rows: [...rows, entry],
+      value: { ok: true, message: `${meta.entity}已登记（${entryNo}）`, entryId: id, status: entry.status } as ActionResult,
+    }
+  })
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+function holdMessage(hold: HoldRule, reason: 'revoked' | 'missing' | 'pending'): string {
+  if (reason === 'revoked') return hold.revoked_message
+  if (reason === 'pending') return hold.pending_message
+  return hold.missing_message
+}
+
+/** 按「原编号」定位来源记录；不用地址等共享字段，避免同地址的另一笔测量被顶替。 */
+function resolveSource(key: string, hold: HoldRule, row: EntryRow): { row: EntryRow | null; reason: 'ok' | 'missing' | 'pending' | 'revoked' } {
+  const ref = String(row[hold.target_field] ?? row[hold.match_field ?? ''] ?? '').trim()
+  const sourceRows = listRows(hold.source)
+  const byRef = ref
+    ? sourceRows.find((item) => String(item[hold.source_field] ?? item[hold.match_field ?? ''] ?? '').trim() === ref)
+    : undefined
+  const source = byRef ?? (/^\d+$/.test(ref) ? sourceRows.find((item) => Number(item.id) === Number(ref)) : undefined)
+  if (!source) return { row: null, reason: 'missing' }
+  if (source.status === '已撤回') return { row: source, reason: 'revoked' }
+  if (source.status !== hold.source_status) return { row: source, reason: 'pending' }
+  return { row: source, reason: 'ok' }
+}
+
+/**
+ * 办理一个动作。
+ * `expectedRevision` 是页面看到这条记录时的修订号；如果另一个窗口已经办理过，
+ * 修订号会对不上，这次办理会被拒绝而不是静默覆盖。
+ */
+export function runAction(
+  key: string,
+  id: number,
+  action: string,
+  expectedRevision?: number,
+): ActionResult {
   const meta = moduleMeta(key)
   const target = domainFor(key).actionTarget(action)
   if (!target) {
     return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
   }
-  const rows = listRows(key)
-  const index = rows.findIndex((row) => Number(row.id) === id)
-  if (index < 0) {
-    return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
-  }
   const hold = meta.hold
   if (hold && action === hold.action) {
-    const link = rows[index][hold.match_field]
-    if (!link || listRows(hold.source).some(row => row[hold.match_field] === link && row.status === hold.source_status)) {
-      return { ok: false, message: hold.message }
+    // 有效交接：按原编号在来源模块里定位，而不是在加载序列里按同地址宽松匹配。
+    // 先做一次快速核对，让「已撤回」这类不需要竞争的结果尽早返回。
+    const rows = listRows(key)
+    const index = rows.findIndex((row) => Number(row.id) === id)
+    if (index < 0) {
+      return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
+    }
+    const link = String(rows[index][hold.target_field] ?? rows[index][hold.match_field ?? ''] ?? '').trim()
+    if (!link) {
+      return { ok: false, message: hold.missing_message }
+    }
+    const preview = resolveSource(key, hold, rows[index])
+    if (preview.reason !== 'ok') {
+      return { ok: false, message: `${holdMessage(hold, preview.reason)}${preview.row ? `（原编号 ${link} 当前「${preview.row.status}」）` : ''}` }
     }
   }
-  const lastStatus = meta.statuses[meta.statuses.length - 1]
-  const updated: EntryRow = {
-    ...rows[index],
-    status: target,
-    pending: target !== lastStatus && target !== '已确认',
-    abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
+
+  if (!listRows(key).some((row) => Number(row.id) === id)) {
+    return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
   }
-  const next = [...rows]
-  next[index] = updated
-  saveRows(key, next)
-  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+  // 办理与校验都在写锁内基于最新数据完成：另一个窗口先办过或撤回了来源测量，
+  // 这里会以最新状态为准拒绝，而不是按旧快照静默覆盖。
+  return commitRows(key, (latest) => {
+    const rejected = (message: string) => ({ rows: null, value: { ok: false, message } as ActionResult })
+    const index = latest.findIndex((row) => Number(row.id) === id)
+    if (index < 0) {
+      return rejected(`没有找到编号为 ${id} 的${meta.entity}`)
+    }
+    const current = latest[index]
+    const actualRevision = Number(current.修订号 ?? 0)
+    if (expectedRevision !== undefined && expectedRevision !== actualRevision) {
+      return rejected(`这条${meta.entity}已被另一个窗口办理（当前状态「${current.status}」，修订号 ${actualRevision}），请先重新读取`)
+    }
+    if (hold && action === hold.action) {
+      const link = String(current[hold.target_field] ?? current[hold.match_field ?? ''] ?? '').trim()
+      if (!link) {
+        return rejected(hold.missing_message)
+      }
+      const source = resolveSource(key, hold, current)
+      if (source.reason !== 'ok') {
+        return rejected(`${holdMessage(hold, source.reason)}${source.row ? `（原编号 ${link} 当前「${source.row.status}」）` : ''}`)
+      }
+    }
+    const lastStatus = meta.statuses[meta.statuses.length - 1]
+    const updated: EntryRow = {
+      ...current,
+      status: target,
+      pending: target !== lastStatus && target !== '已确认',
+      abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
+      修订号: actualRevision + 1,
+      最后动作: action,
+      办理时刻: new Date().toISOString(),
+      办理窗口: windowId(),
+    }
+    const next = [...latest]
+    next[index] = updated
+    return {
+      rows: next,
+      value: {
+        ok: true,
+        message: `${meta.entity}已${action}，当前状态「${target}」（修订号 ${updated.修订号}）`,
+        entryId: id,
+        action,
+        status: target,
+        windowId: updated.办理窗口,
+      } as ActionResult,
+    }
+  })
+}
+
+/** 批量办理：全部基于重新读取的最新数据，逐条仍然走同一套校验。 */
+export function batchRunAction(key: string, action: string): { success: number; failed: number; message: string } {
+  const rows = listRows(key)
+  let success = 0
+  let failed = 0
+
+  for (const row of rows) {
+    const result = runAction(key, Number(row.id), action, Number(row.修订号 ?? 0))
+    if (result.ok) {
+      success++
+    } else {
+      failed++
+    }
+  }
+  return {
+    success,
+    failed,
+    message: `批量${action}: 成功${success}条, 失败${failed}条`,
+  }
+}
+
+export function batchConfirmAll(): { results: { key: string; name: string; confirmed: number; failed: number }[] } {
+  const results: { key: string; name: string; confirmed: number; failed: number }[] = []
+  for (const meta of MODULE_BY_KEY.values()) {
+    const batch = batchRunAction(meta.key, '提交确认')
+    results.push({
+      key: meta.key,
+      name: meta.name,
+      confirmed: batch.success,
+      failed: batch.failed,
+    })
+  }
+  return { results }
 }
 
 export function resetModule(key: string): PageResult {
@@ -84,10 +239,112 @@ export function resetModule(key: string): PageResult {
   return listEntries(key)
 }
 
+export function batchResetAll(): void {
+  const next: Record<string, EntryRow[]> = {}
+  for (const meta of MODULE_BY_KEY.values()) {
+    next[meta.key] = seedRows(meta.key)
+  }
+  saveAllRows(next)
+}
+
+// ========== 交接核对 ==========
+
+/** 列出所有阻塞单与原加载序列的交接核对结果，用于复查哪一笔测量有效。 */
+/** 列出所有阻塞单与原加载序列的交接核对结果，用于复查哪一笔测量有效。 */
+export function checkHandoff(key: string = 'block'): HandoffCheck[] {
+  const meta = moduleMeta(key)
+  const hold = meta.hold
+  const rows = listRows(key)
+  if (!hold) return []
+  const blocksByRef = new Map<string, number[]>()
+  for (const row of rows) {
+    const ref = String(row[hold.target_field] ?? row[hold.match_field ?? ''] ?? '').trim()
+    // 已撤回的阻塞单不占用原编号，不会影响仍有效的另一笔。
+    if (!ref || row.status === '已撤回') continue
+    blocksByRef.set(ref, [...(blocksByRef.get(ref) ?? []), Number(row.id)])
+  }
+  return rows.map((row) => {
+    const ref = String(row[hold.target_field] ?? row[hold.match_field ?? ''] ?? '').trim()
+    const source = resolveSource(key, hold, row)
+    const withdrawn = row.status === '已撤回'
+    const duplicates = ref && !withdrawn
+      ? (blocksByRef.get(ref) ?? []).filter((id) => id !== Number(row.id))
+      : []
+    let reason = ''
+    if (!ref) reason = hold.missing_message
+    else if (withdrawn) reason = `阻塞单本身已撤回，不作为受理结果（原编号 ${ref} 仍为「${source.row?.status ?? '未找到'}」）`
+    else if (source.reason === 'missing') reason = `${hold.missing_message}（原编号 ${ref}）`
+    else if (source.reason === 'revoked') reason = `${hold.revoked_message}（原编号 ${ref}）`
+    else if (source.reason === 'pending') reason = `${hold.pending_message}（原编号 ${ref} 当前「${source.row?.status}」）`
+    else if (duplicates.length) reason = `同一原编号 ${ref} 已有多张阻塞单（${duplicates.join('、')}），只有实际受理的那一笔有效`
+    else if (row.status !== '已确认') reason = `原编号 ${ref} 仍为「${source.row?.status}」，但本阻塞单尚未办理（当前「${row.status}」）`
+    else reason = `原编号 ${ref} 仍为「${source.row?.status}」，交接有效`
+    const valid = !withdrawn && row.status === '已确认' && source.reason === 'ok' && duplicates.length === 0
+    return {
+      blockId: Number(row.id),
+      blockNo: String(row[ENTRY_NO_FIELD] ?? ''),
+      blockResource: String(row['阻塞资源'] ?? ''),
+      blockStatus: String(row.status),
+      sourceRef: ref,
+      sourceId: source.row ? Number(source.row.id) : null,
+      sourceStatus: source.row ? String(source.row.status) : null,
+      valid,
+      reason,
+      duplicateBlockIds: duplicates,
+    }
+  })
+}
+
+/**
+ * 跨模块：从一条已确认的加载序列发起阻塞调查，生成指向该「原编号」的阻塞单。
+ * 一个原编号只允许存在一张未撤回的阻塞单，同地址的另一笔测量不会被顺带占用。
+ */
+export function submitToBlock(timelineId: number): ActionResult {
+  const timeline = listRows('timeline').find((row) => Number(row.id) === timelineId)
+  if (!timeline) {
+    return { ok: false, message: `没有找到编号为 ${timelineId} 的加载序列` }
+  }
+  if (timeline.status !== '已确认') {
+    return { ok: false, message: `加载序列当前「${timeline.status}」，需为「已确认」才能提交阻塞清单` }
+  }
+  const ref = String(timeline[ENTRY_NO_FIELD] ?? '').trim()
+  if (!ref) {
+    return { ok: false, message: '该加载序列缺少登记编号，无法作为原编号交接' }
+  }
+  const existing = listRows('block').find(
+    (row) => String(row['加载序列原编号'] ?? '').trim() === ref && row.status !== '已撤回',
+  )
+  if (existing) {
+    return { ok: false, message: `原编号 ${ref} 已有阻塞单 ${String(existing[ENTRY_NO_FIELD] ?? existing.id)}，不能重复受理` }
+  }
+  const start = Number(timeline['起始时刻']) || 0
+  const ready = Number(timeline['就绪时刻']) || 0
+  const blockTime = Math.max(0, ready - start)
+  const path = String(timeline['页面路径'] ?? '')
+  return createEntry('block', {
+    阻塞资源: path || `/page/${timelineId}`,
+    阻塞类型: 'Network-blocking',
+    阻塞时长: String(blockTime),
+    加载序列原编号: ref,
+    负责人: String(timeline['负责人'] ?? ''),
+    生效版本: String(timeline['生效版本'] ?? ''),
+    附注: `由加载序列 ${ref} 发起阻塞调查`,
+  })
+}
+
+// ========== 导出 ==========
+
 function csvCell(value: unknown): string {
   let text = value === null || value === undefined ? '' : String(value)
   if (/^[=+@-]/.test(text)) text = `'${text}`
   return `"${text.replace(/"/g, '""')}"`
+}
+
+/** 导出用到的列：业务字段 + 状态 + 修订号，另加阻塞单的来源原编号核对结果。 */
+function exportColumns(meta: ModuleMeta): string[] {
+  const base = ['id', ...meta.fields, 'status', '修订号', '最后动作', '办理时刻']
+  if (meta.hold?.source_field) base.push('来源原编号状态')
+  return base
 }
 
 export function exportEntries(
@@ -95,12 +352,23 @@ export function exportEntries(
   filters: Record<string, string> = {},
 ): { filename: string; content: string } {
   const meta = moduleMeta(key)
-  const header = ['id', ...meta.fields, 'status']
+  const checks = meta.hold ? new Map(checkHandoff(key).map((c) => [c.blockId, c])) : null
+  const header = exportColumns(meta)
   const lines = [header.map(csvCell).join(',')]
   for (const row of filterRows(listRows(key), filters)) {
-    lines.push([row.id, ...meta.fields.map((field) => row[field] ?? ''), row.status].map(csvCell).join(','))
+    const check = checks?.get(Number(row.id))
+    const values: unknown[] = [
+      row.id,
+      ...meta.fields.map((field) => row[field] ?? ''),
+      row.status,
+      row.修订号 ?? 0,
+      row.最后动作 ?? '',
+      row.办理时刻 ?? '',
+    ]
+    if (meta.hold?.source_field) values.push(check ? (check.valid ? '有效' : check.reason) : '未核对')
+    lines.push(values.map(csvCell).join(','))
   }
-  return { filename: `${meta.key}.csv`, content: `\uFEFF${lines.join('\n')}` }
+  return { filename: `${meta.key}.csv`, content: `﻿${lines.join('\n')}` }
 }
 
 export function downloadEntries(key: string, filters: Record<string, string> = {}): void {
@@ -180,7 +448,7 @@ export interface FullExportData {
 export function exportAllJson(): FullExportData {
   const data = allRows()
   return {
-    exportVersion: 1,
+    exportVersion: 2,
     exportedAt: new Date().toISOString(),
     repo: 'load-timeline',
     modules: data,
@@ -241,6 +509,7 @@ function sanitizeRow(row: Record<string, unknown>): EntryRow {
     status: typeof row.status === 'string' ? row.status : '草稿',
     pending: typeof row.pending === 'boolean' ? row.pending : true,
     abnormal: typeof row.abnormal === 'boolean' ? row.abnormal : false,
+    修订号: typeof row.修订号 === 'number' ? row.修订号 : 0,
     ...row,
   }
 }
@@ -260,7 +529,8 @@ export function importFromJson(jsonStr: string): ImportResult {
       return result
     }
     const modules = (parsed.modules ?? parsed) as Record<string, unknown>
-    const existingData = allRows()
+    // 以文件内容为准整库合并，避免漏掉另一个标签页刚写入的模块。
+    const next = allRows()
 
     for (const [key, rows] of Object.entries(modules)) {
       const validationErrors = validateImportModule(key, rows as unknown[])
@@ -269,14 +539,16 @@ export function importFromJson(jsonStr: string): ImportResult {
         result.skippedEntries += Array.isArray(rows) ? (rows as unknown[]).length : 0
         continue
       }
-      const existing = existingData[key] ?? []
-      const sanitizedRows = (rows as Record<string, unknown>[]).map(sanitizeRow)
+      const existing = next[key] ?? []
+      // 同 id 的已存在记录保留本机受理结果；只补入真正新的记录。
       const existingIds = new Set(existing.map((r) => r.id))
+      const sanitizedRows = (rows as Record<string, unknown>[]).map(sanitizeRow)
       const newRows = sanitizedRows.filter((r) => !existingIds.has(r.id))
-      saveRows(key, [...existing, ...newRows])
+      next[key] = [...existing, ...newRows]
       result.importedModules++
       result.importedEntries += newRows.length
     }
+    saveAllRows(next)
     result.ok = result.errors.length === 0
   } catch (err) {
     result.errors.push(`JSON解析异常: ${err instanceof Error ? err.message : String(err)}`)
@@ -284,53 +556,11 @@ export function importFromJson(jsonStr: string): ImportResult {
   return result
 }
 
-// ========== 批量操作 ==========
-
-export function batchRunAction(key: string, action: string): { success: number; failed: number; message: string } {
-  const rows = listRows(key)
-  let success = 0
-  let failed = 0
-
-  for (const row of rows) {
-    const result = runAction(key, Number(row.id), action)
-    if (result.ok) {
-      success++
-    } else {
-      failed++
-    }
-  }
-  return {
-    success,
-    failed,
-    message: `批量${action}: 成功${success}条, 失败${failed}条`,
-  }
-}
-
-export function batchConfirmAll(): { results: { key: string; name: string; confirmed: number; failed: number }[] } {
-  const results: { key: string; name: string; confirmed: number; failed: number }[] = []
-  for (const meta of MODULE_BY_KEY.values()) {
-    const batch = batchRunAction(meta.key, '提交确认')
-    results.push({
-      key: meta.key,
-      name: meta.name,
-      confirmed: batch.success,
-      failed: batch.failed,
-    })
-  }
-  return { results }
-}
-
-export function batchResetAll(): void {
-  for (const meta of MODULE_BY_KEY.values()) {
-    resetRows(meta.key)
-  }
-}
-
 // ========== 增强导出 ==========
 
 export function downloadCrossModuleCsv(): void {
   const data = allRows()
-  const header = ['模块', 'ID', '状态', '待处理', '异常']
+  const header = ['模块', 'ID', '状态', '待处理', '异常', '修订号', '最后动作', '办理时刻']
   const lines = [header.map(csvCell).join(',')]
   for (const [key, rows] of Object.entries(data)) {
     const meta = MODULE_BY_KEY.get(key)
@@ -342,10 +572,13 @@ export function downloadCrossModuleCsv(): void {
         String(row.status),
         row.pending ? '是' : '否',
         row.abnormal ? '是' : '否',
+        row.修订号 ?? 0,
+        row.最后动作 ?? '',
+        row.办理时刻 ?? '',
       ].map(csvCell).join(','))
     }
   }
-  const blob = new Blob([`\uFEFF${lines.join('\n')}`], { type: 'text/csv;charset=utf-8' })
+  const blob = new Blob([`﻿${lines.join('\n')}`], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = url

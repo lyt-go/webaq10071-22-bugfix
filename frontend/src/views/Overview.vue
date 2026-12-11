@@ -63,7 +63,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
   loadOverview,
@@ -72,6 +72,7 @@ import {
   downloadAllJson,
   downloadCrossModuleCsv,
 } from '@/api/local-service'
+import { subscribeRows } from '@/data/local-store'
 import type { OverviewResult } from '@/data/types'
 
 const cards = ref<OverviewResult['cards']>([])
@@ -109,5 +110,16 @@ function downloadCsv() {
   try { downloadCrossModuleCsv() } catch { /* noop */ }
 }
 
-onMounted(refresh)
+let unsubscribe: (() => void) | null = null
+
+onMounted(() => {
+  refresh()
+  // 同一浏览器其他标签页的登记/办理会实时反映到概览与聚合表。
+  unsubscribe = subscribeRows(refresh)
+})
+
+onBeforeUnmount(() => {
+  unsubscribe?.()
+  unsubscribe = null
+})
 </script>

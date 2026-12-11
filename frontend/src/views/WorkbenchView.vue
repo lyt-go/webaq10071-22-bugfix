@@ -42,6 +42,29 @@
       <p style="margin: 0; font-size: 13px;">{{ domainStatsText }}</p>
     </div>
 
+    <section v-if="handoffChecks.length" class="handoff-panel" data-testid="handoff-panel">
+      <h3>交接核对</h3>
+      <p class="page-desc">阻塞单按「加载序列原编号」逐条核对；同地址的另一笔测量不能顶替已撤回的原采样。</p>
+      <table class="data-table">
+        <thead>
+          <tr><th>阻塞单</th><th>阻塞资源</th><th>当前状态</th><th>原编号</th><th>原采样状态</th><th>核对结果</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="item in handoffChecks" :key="item.blockId" :data-testid="`handoff-${item.blockId}`">
+            <td>{{ item.blockNo || item.blockId }}</td>
+            <td>{{ item.blockResource }}</td>
+            <td>{{ item.blockStatus }}</td>
+            <td>{{ item.sourceRef || '—' }}</td>
+            <td>{{ item.sourceStatus || '—' }}</td>
+            <td>
+              <span :class="item.valid ? 'pass-tag' : 'fail-tag'">{{ item.valid ? '有效' : '无效' }}</span>
+              <span class="handoff-reason">{{ item.reason }}</span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
     <form class="filter-bar" @submit.prevent="reload">
       <label v-for="field in filterFields" :key="field" class="filter-item">
         <span>{{ field }}</span>
@@ -74,6 +97,18 @@
             >
               {{ action }}
             </button>
+            <button
+              v-if="meta.key === 'timeline'"
+              class="link"
+              type="button"
+              :data-testid="`blockify-${row.id}`"
+              @click="blockify(row)"
+            >
+              发起阻塞调查
+            </button>
+            <span v-if="row.办理窗口" class="row-meta" :data-testid="`meta-${row.id}`">
+              修订 {{ row.修订号 ?? 0 }} · {{ row.最后动作 }} · {{ row.办理窗口 }}
+            </span>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -102,15 +137,17 @@
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <span v-if="noticeMessage" class="notice-text" data-testid="notice">{{ noticeMessage }}</span>
+      <span v-if="errorMessage" class="error-text" data-testid="error">{{ errorMessage }}</span>
     </footer>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
+  checkHandoff,
   createEntry,
   downloadEntries,
   listEntries,
@@ -118,9 +155,10 @@ import {
   runAction as applyAction,
   batchRunAction,
   resetModule,
-  generateCrossModuleReport,
+  submitToBlock,
 } from '@/api/local-service'
-import type { EntryRow } from '@/data/types'
+import { subscribeRows } from '@/data/local-store'
+import type { EntryRow, HandoffCheck } from '@/data/types'
 import { domainFor } from '@/domain'
 
 const props = defineProps<{ moduleKey: string }>()
@@ -128,6 +166,8 @@ const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
+const noticeMessage = ref('')
+const handoffChecks = ref<HandoffCheck[]>([])
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
@@ -213,8 +253,10 @@ function resetFilters() {
 
 async function exportRows() {
   errorMessage.value = ''
+  noticeMessage.value = ''
   try {
     await downloadEntries(meta.key, filters.value)
+    noticeMessage.value = `已导出${meta.name}清单，含修订号与办理动作`
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '导出失败'
   }
@@ -223,6 +265,7 @@ async function exportRows() {
 function openCreate() {
   createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
   errorMessage.value = ''
+  noticeMessage.value = ''
   showCreate.value = true
 }
 
@@ -233,6 +276,7 @@ async function submitCreate() {
     const result = await createEntry(meta.key, createValues.value)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
+    noticeMessage.value = result.message
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '登记失败'
@@ -243,29 +287,49 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  noticeMessage.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    // 带上页面看到的修订号：另一个窗口先办过的话这里会被拒绝，不会静默覆盖。
+    const result = await applyAction(meta.key, Number(row.id), action, Number(row.修订号 ?? 0))
     if (!result.ok) throw new Error(result.message)
-    await reload()
+    noticeMessage.value = result.message
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  } finally {
+    // 成功或需重办都以本机最新数据为准重新读取，不重新下载页面脚本。
+    await reload()
   }
 }
 
 async function batchConfirm() {
   errorMessage.value = ''
+  noticeMessage.value = ''
   try {
     const result = await batchRunAction(meta.key, '提交确认')
-    errorMessage.value = result.message
+    noticeMessage.value = result.message
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '批量确认失败'
   }
 }
 
+async function blockify(row: EntryRow) {
+  errorMessage.value = ''
+  noticeMessage.value = ''
+  try {
+    const result = await submitToBlock(Number(row.id))
+    if (!result.ok) throw new Error(result.message)
+    noticeMessage.value = `${result.message}，编号 ${String(row['登记编号'] ?? '')}`
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '发起阻塞调查失败'
+  }
+}
+
 async function resetCurrentModule() {
   if (confirm(`确定要重置${meta.name}模块为初始示例数据吗？`)) {
     resetModule(meta.key)
+    noticeMessage.value = `${meta.name}已重置`
     await reload()
   }
 }
@@ -279,10 +343,23 @@ async function reload() {
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
+    handoffChecks.value = meta.hold ? checkHandoff(meta.key) : []
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
 }
 
-onMounted(reload)
+let unsubscribe: (() => void) | null = null
+
+onMounted(() => {
+  void reload()
+  // 同一浏览器的另一个标签页写入后，本页直接读 localStorage 刷新列表，
+  // 不整页跳转、不重新下载工作台脚本。
+  unsubscribe = subscribeRows(() => { void reload() })
+})
+
+onBeforeUnmount(() => {
+  unsubscribe?.()
+  unsubscribe = null
+})
 </script>
